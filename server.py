@@ -123,6 +123,18 @@ class KaraServer(http.server.SimpleHTTPRequestHandler):
                 self._send_json({'error': str(e)}, status=502)
             return
 
+        if self.path.startswith('/api/translate?q='):
+            text = urllib.parse.unquote(self.path.split('q=', 1)[1])
+            url = ('https://translate.googleapis.com/translate_a/single'
+                   '?client=gtx&sl=en&tl=pt-br&dt=t&q=' + urllib.parse.quote(text))
+            try:
+                data = json.loads(fetch(url, {'User-Agent': 'Mozilla/5.0'}))
+                out = ''.join(s[0] for s in (data[0] or []) if s and s[0])
+                self._send_json({'text': out})
+            except Exception as e:
+                self._send_json({'error': str(e)}, status=502)
+            return
+
         # Serve arquivos normais (index.html, etc)
         return super().do_GET()
 

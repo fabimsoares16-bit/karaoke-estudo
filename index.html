@@ -882,34 +882,94 @@ function parseLRC(syncedLyrics) {
 /* =============================================================
    TRANSLATION — Google Translate API (gtx)
    ============================================================= */
+const TRANSLATE_FAIL = '(clique para traduzir)';
+
+// Tenta primeiro o proxy do servidor (/api/translate): no celular a chamada direta
+// ao translate.googleapis.com costuma ser bloqueada (CORS, bloqueador de rastreio,
+// limite por IP da operadora). A chamada direta fica só como reserva.
 async function translateText(text) {
-  try {
-    const res = await fetch(
-      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=pt-br&dt=t&q=${encodeURIComponent(text)}`
-    );
-    const data = await res.json();
-    if (data && data[0]) {
-      return data[0].map(s => s[0]).join('');
+  const q = encodeURIComponent(text);
+  const attempts = [
+    async () => {
+      const res = await fetchWithTimeout(`/api/translate?q=${q}`, 10000);
+      if (!res.ok) throw new Error('proxy ' + res.status);
+      const d = await res.json();
+      return d.text || '';
+    },
+    async () => {
+      const res = await fetchWithTimeout(
+        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=pt-br&dt=t&q=${q}`, 8000);
+      if (!res.ok) throw new Error('gtx ' + res.status);
+      const data = await res.json();
+      return data && data[0] ? data[0].map(s => s[0]).join('') : '';
+    },
+  ];
+  for (const attempt of attempts) {
+    try {
+      const out = await attempt();
+      if (out) return out;
+    } catch (e) {
+      console.warn('Translation attempt failed:', e);
     }
-  } catch (e) {
-    console.error('Translation error:', e);
   }
   return '';
 }
 
+// Traduz várias linhas por requisição (juntas por quebra de linha): bem menos
+// chamadas, o que evita o bloqueio por excesso de requisições no celular.
 async function translateLines(lines, onProgress) {
-  const results = [];
-  // Batch: send a few lines at a time to avoid rate limits
-  for (let i = 0; i < lines.length; i++) {
-    const text = lines[i].text;
-    if (text.length < 3) { results.push(text); continue; }
-    const translated = await translateText(text);
-    results.push(translated || '(clique para traduzir)');
-    if (onProgress) onProgress(i + 1, lines.length);
-    // small delay to avoid rate limiting
-    if (i < lines.length - 1) await sleep(120);
+  const texts = lines.map(l => (typeof l === 'string' ? l : l.text) || '');
+  const results = new Array(texts.length).fill('');
+  const MAX_CHARS = 1200;
+  let i = 0;
+  while (i < texts.length) {
+    const idxs = [];
+    let len = 0;
+    while (i < texts.length && (idxs.length === 0 || len + texts[i].length + 1 <= MAX_CHARS)) {
+      idxs.push(i); len += texts[i].length + 1; i++;
+    }
+    const translated = await translateText(idxs.map(k => texts[k]).join('\n'));
+    const parts = translated ? translated.split('\n') : [];
+    if (parts.length === idxs.length) {
+      idxs.forEach((k, j) => { results[k] = parts[j].trim(); });
+    } else {
+      // O lote não voltou alinhado: traduz linha a linha
+      for (const k of idxs) {
+        results[k] = texts[k].length < 3 ? texts[k] : await translateText(texts[k]);
+        await sleep(80);
+      }
+    }
+    if (onProgress) onProgress(i, texts.length);
   }
-  return results;
+  return results.map((t, k) => t || (texts[k].length < 3 ? texts[k] : TRANSLATE_FAIL));
+}
+
+// Músicas salvas no celular quando a tradução falhava ficaram com
+// "(clique para traduzir)". Ao abrir, refaz só essas linhas e salva.
+async function repairTranslations(song) {
+  const missing = song.lyrics.filter(l => !l.tag && (!l.ptRaw || l.ptRaw === TRANSLATE_FAIL));
+  if (!missing.length || song._repairing) return;
+  song._repairing = true;
+  try {
+    const texts = missing.map(l => l.words.map(w => w[0]).join(' '));
+    const out = await translateLines(texts);
+    let changed = false;
+    missing.forEach((l, j) => {
+      if (out[j] && out[j] !== TRANSLATE_FAIL) {
+        const c1 = l.words[0] ? l.words[0][1] : 1;
+        const c2 = l.words[l.words.length - 1] ? l.words[l.words.length - 1][1] : c1;
+        l.ptRaw = out[j];
+        l.pt = colorizeByWords(out[j], c1, c2);
+        changed = true;
+      }
+    });
+    if (changed) {
+      saveSong(song);
+      if (state.currentSong && state.currentSong.id === song.id) buildLyrics(song.lyrics);
+    }
+  } finally {
+    delete song._repairing;
+  }
 }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -1351,7 +1411,7 @@ async function processSong(item, videoId, isLocal = false) {
       info.textContent = `Traduzindo ${done}/${total}...`;
     });
   } catch {
-    translations = lrcLines.map(() => '(clique para traduzir)');
+    translations = lrcLines.map(() => TRANSLATE_FAIL);
   }
   info.textContent = `${item.trackName} — ${item.artistName}`;
   updateStep(2, 'done');
@@ -1504,6 +1564,7 @@ async function openPlayer(song) {
   document.getElementById('songArtist').textContent = song.artist + (song.album ? ' · ' + song.album : '');
 
   buildLyrics(song.lyrics);
+  repairTranslations(song);
 
   const playBtn = document.getElementById('playBtn');
   const statusEl = document.getElementById('playerStatus');
