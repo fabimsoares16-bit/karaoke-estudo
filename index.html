@@ -1318,7 +1318,8 @@ async function fetchLyricsFor(item) {
 
 async function fetchYouTubeId(item) {
   const q = encodeURIComponent(item.artistName + ' ' + item.trackName + ' audio');
-  const res = await fetchWithTimeout(`/api/search_yt?q=${q}`, 10000);
+  const dur = item.duration ? `&dur=${Math.round(item.duration)}` : '';
+  const res = await fetchWithTimeout(`/api/search_yt?q=${q}${dur}`, 10000);
   if (!res.ok) return null;
   const data = await res.json();
   return data.videoId || null;
@@ -1876,7 +1877,7 @@ function toggleEditMode() {
   document.getElementById('toggleEdit').classList.toggle('on', state.editing);
   const status = document.getElementById('playerStatus');
   status.innerHTML = state.editing
-    ? 'Modo ajuste: toque a música e clique <b>marcar início</b>'
+    ? 'Modo ajuste: toque a música e clique <b>marcar início</b> na linha que está sendo cantada (as seguintes acompanham)'
     : 'Modo ajuste desligado.';
 }
 
@@ -1899,11 +1900,29 @@ function markStart(i, e) {
   const song = state.currentSong;
   if (!song) return;
 
-  song.lyrics[i].start = parseFloat(t.toFixed(2));
-  lineEls[i].querySelector('.time-badge').textContent = fmt(t);
+  // Desloca esta linha e TODAS as seguintes pela mesma diferença: quando o vídeo
+  // do YouTube tem a intro cortada (ou mais longa) que a letra sincronizada,
+  // basta marcar a primeira linha para a música inteira voltar a acompanhar.
+  const delta = parseFloat(t.toFixed(2)) - song.lyrics[i].start;
+  const prevStart = song.lyrics[i].start;
+  song.lyrics.forEach((item, k) => {
+    if (item.tag || k < i || item.start < prevStart) return;
+    item.start = Math.max(0, parseFloat((item.start + delta).toFixed(2)));
+    item.end = Math.max(item.start + 0.5, parseFloat((item.end + delta).toFixed(2)));
+    const badge = lineEls[k] && lineEls[k].querySelector('.time-badge');
+    if (badge) badge.textContent = fmt(item.start);
+  });
+  // a linha anterior termina onde esta começa
+  for (let k = i - 1; k >= 0; k--) {
+    const prev = song.lyrics[k];
+    if (prev.tag) continue;
+    if (prev.end > song.lyrics[i].start) prev.end = song.lyrics[i].start;
+    break;
+  }
   rebuildMeta();
   saveSong(song);
-  showToast(`Início marcado em ${fmt(t)}`);
+  const sign = delta >= 0 ? '+' : '−';
+  showToast(`Início marcado em ${fmt(t)} — linhas seguintes ajustadas (${sign}${Math.abs(delta).toFixed(1)}s)`);
 }
 
 function rebuildMeta() {
