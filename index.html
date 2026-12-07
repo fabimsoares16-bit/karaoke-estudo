@@ -1061,8 +1061,10 @@ function initYTPlayer(videoId) {
               150: 'Vídeo não permite reprodução embutida',
             };
             const msg = msgs[e.data] || 'Erro desconhecido (' + e.data + ')';
-            document.getElementById('playerStatus').innerHTML =
-              '⚠️ <b>Erro YouTube:</b> ' + msg + '. Tente outro link.';
+            handleYTUnavailable(e.data).then(switched => {
+              if (!switched) document.getElementById('playerStatus').innerHTML =
+                '⚠️ <b>Erro YouTube:</b> ' + msg + '. Tente outro link.';
+            });
           },
         }
       });
@@ -1259,7 +1261,7 @@ async function selectResult(id) {
     if (!item.duration && lyrics.duration) item.duration = lyrics.duration;
     if (lyrics.syncedLyrics && lyrics.duration) item.lyricDuration = lyrics.duration;
   }
-  const videoId = pickYouTubeVideo(ytData, item.lyricDuration || item.duration);
+  const videoId = pickYouTubeVideo(ytData, item, item.lyricDuration || item.duration);
 
   if (!item.syncedLyrics && !item.plainLyrics) {
     if (card) card.innerHTML = originalHtml;
@@ -1332,43 +1334,100 @@ const YT_BAD_WORDS = ['lyric', 'letra', 'legendado', 'traducao', 'tradução', '
   'cover', 'remix', 'sped up', 'slowed', 'nightcore', '8d', 'karaoke', 'instrumental',
   'acoustic', 'acústico', 'reverb'];
 
-// Escolhe o vídeo usando a duração da LETRA sincronizada (é ela que define os tempos).
-function pickYouTubeVideo(data, lyricDur) {
-  if (!data) return null;
-  const list = Array.isArray(data.results) ? data.results : [];
-  if (!list.length || !lyricDur) return data.videoId || null;
-  const score = v => {
+// Confere se o vídeo é mesmo desta música: o título precisa conter o nome da
+// faixa (sem "(feat. ...)", "- Remastered" etc.) e, de preferência, o artista
+// no título ou no canal. Evita tocar outra música no lugar.
+function videoMatch(v, item) {
+  const title = normName(v.title), ch = normName(v.channel);
+  const track = normName((item.trackName || '').replace(/\s*[\(\[].*?[\)\]]/g, '').split(' - ')[0]);
+  const artist = normName((item.artistName || '').split(/,|&| feat\.? | ft\.? | x /i)[0]);
+  return {
+    track: !track || title.includes(track),
+    artist: !artist || title.includes(artist) || ch.includes(artist),
+  };
+}
+
+// Ordena os vídeos candidatos: só os desta música, preferindo o áudio oficial
+// do álbum (canal Topic) com a mesma duração da letra sincronizada.
+function rankYouTubeVideos(data, item, lyricDur, exclude = []) {
+  const list = (data && Array.isArray(data.results)) ? data.results : [];
+  if (!list.length) return data && data.videoId && !exclude.includes(data.videoId) ? [data.videoId] : [];
+  const scored = [];
+  for (const v of list) {
+    if (!v.videoId || exclude.includes(v.videoId)) continue;
+    const m = videoMatch(v, item);
+    if (!m.track) continue;                       // outra música: descarta
     let s = v.topic ? 4 : 0;
+    if (!m.artist) s -= 3;                        // mesmo nome, outro artista
     const t = (v.title || '').toLowerCase();
     if (YT_BAD_WORDS.some(w => t.includes(w))) s -= 3;
     if (t.includes('official audio') || t.includes('áudio oficial')) s += 1;
-    if (v.duration != null) {
+    if (lyricDur && v.duration != null) {
       const d = Math.abs(v.duration - lyricDur);
       s += d <= 2 ? 3 : d <= 4 ? 1.5 : d <= 10 ? 0 : -2;
     }
-    return s;
-  };
-  return [...list].sort((a, b) => score(b) - score(a))[0].videoId || data.videoId || null;
+    scored.push({ id: v.videoId, s });
+  }
+  return scored.sort((x, y) => y.s - x.s).map(x => x.id).slice(0, 8);
+}
+
+function pickYouTubeVideo(data, item, lyricDur) {
+  const ranked = rankYouTubeVideos(data, item, lyricDur);
+  item.videoCandidates = ranked;
+  return ranked[0] || null;
 }
 
 async function fetchYouTubeId(item, lyricDur) {
   const data = await fetchYouTubeCandidates(item);
-  return pickYouTubeVideo(data, lyricDur || item.duration);
+  return pickYouTubeVideo(data, item, lyricDur || item.duration);
 }
 
 // Músicas salvas antes desta correção usam o 1º vídeo da busca (às vezes um
-// lyric video com intro diferente). Ao abrir, troca pelo áudio oficial uma vez.
-const YT_MATCH_VERSION = 2;
+// lyric video com intro diferente ou outra música). Ao abrir, refaz a escolha uma vez.
+const YT_MATCH_VERSION = 3;
 async function upgradeSongVideo(song) {
   if (song.isLocal || song.ytMatch >= YT_MATCH_VERSION || song.manualSync) return;
   try {
     const lyricDur = song.lyricDuration || song.duration;
-    const id = await fetchYouTubeId(
-      { artistName: song.artist, trackName: song.title, duration: lyricDur }, lyricDur);
-    if (id) song.videoId = id;
+    const item = { artistName: song.artist, trackName: song.title, duration: lyricDur };
+    const id = await fetchYouTubeId(item, lyricDur);
+    if (id) { song.videoId = id; song.videoCandidates = item.videoCandidates; }
     song.ytMatch = YT_MATCH_VERSION;
     saveSong(song);
   } catch { /* mantém o vídeo antigo */ }
+}
+
+// Vídeo indisponível (removido, bloqueado no país ou sem permissão para tocar
+// fora do YouTube): troca sozinho pelo próximo candidato desta mesma música.
+let ytSwitching = false;
+async function handleYTUnavailable(code) {
+  const song = state.currentSong;
+  if (!song || song.isLocal || ytSwitching || ![100, 101, 150].includes(code)) return false;
+  ytSwitching = true;
+  const statusEl = document.getElementById('playerStatus');
+  try {
+    song.failedVideos = [...new Set([...(song.failedVideos || []), song.videoId])];
+    let next = (song.videoCandidates || []).find(id => !song.failedVideos.includes(id));
+    if (!next) {
+      statusEl.innerHTML = 'Vídeo indisponível. Procurando outra versão...';
+      const lyricDur = song.lyricDuration || song.duration;
+      const item = { artistName: song.artist, trackName: song.title, duration: lyricDur };
+      const data = await fetchYouTubeCandidates(item).catch(() => null);
+      song.videoCandidates = rankYouTubeVideos(data, item, lyricDur, song.failedVideos);
+      next = song.videoCandidates[0];
+    }
+    if (!next || !ytPlayer) return false;
+    song.videoId = next;
+    saveSong(song);
+    statusEl.innerHTML = 'Vídeo indisponível — troquei por outra versão. Pressione <b>▶</b>';
+    ytPlayer.cueVideoById(next);
+    return true;
+  } catch (e) {
+    console.error('Falha ao trocar vídeo:', e);
+    return false;
+  } finally {
+    ytSwitching = false;
+  }
 }
 
 function resetYtModalUI() {
@@ -1529,6 +1588,8 @@ async function processSong(item, videoId, isLocal = false) {
     videoId: videoId,
     isLocal: isLocal,
     ytMatch: YT_MATCH_VERSION,
+    videoCandidates: (item.videoCandidates || []).filter(id => id !== videoId).length
+      ? item.videoCandidates : [],
     lyricDuration: item.lyricDuration || item.duration,
     lyrics: finalLyrics,
     lastPlayed: new Date().toISOString(),
