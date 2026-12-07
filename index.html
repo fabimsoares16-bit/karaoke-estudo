@@ -1248,16 +1248,18 @@ async function selectResult(id) {
   }
 
   // Busca a letra (lrclib com sincronia; senão lyrics.ovh) e o vídeo em paralelo.
-  const [lyrics, videoId] = await Promise.all([
+  const [lyrics, ytData] = await Promise.all([
     fetchLyricsFor(item).catch(() => null),
-    fetchYouTubeId(item).catch(() => null),
+    fetchYouTubeCandidates(item).catch(() => null),
   ]);
 
   if (lyrics) {
     item.syncedLyrics = lyrics.syncedLyrics || null;
     item.plainLyrics = lyrics.plainLyrics || null;
     if (!item.duration && lyrics.duration) item.duration = lyrics.duration;
+    if (lyrics.syncedLyrics && lyrics.duration) item.lyricDuration = lyrics.duration;
   }
+  const videoId = pickYouTubeVideo(ytData, item.lyricDuration || item.duration);
 
   if (!item.syncedLyrics && !item.plainLyrics) {
     if (card) card.innerHTML = originalHtml;
@@ -1316,13 +1318,57 @@ async function fetchLyricsFor(item) {
   return null;
 }
 
-async function fetchYouTubeId(item) {
+// Pergunta ao servidor os vídeos candidatos. O servidor já prefere o áudio
+// oficial do álbum (canal "Artista - Topic"), que tem os mesmos tempos da letra.
+async function fetchYouTubeCandidates(item) {
   const q = encodeURIComponent(item.artistName + ' ' + item.trackName + ' audio');
   const dur = item.duration ? `&dur=${Math.round(item.duration)}` : '';
-  const res = await fetchWithTimeout(`/api/search_yt?q=${q}${dur}`, 10000);
+  const res = await fetchWithTimeout(`/api/search_yt?q=${q}${dur}`, 12000);
   if (!res.ok) return null;
-  const data = await res.json();
-  return data.videoId || null;
+  return res.json();
+}
+
+const YT_BAD_WORDS = ['lyric', 'letra', 'legendado', 'traducao', 'tradução', 'live', 'ao vivo',
+  'cover', 'remix', 'sped up', 'slowed', 'nightcore', '8d', 'karaoke', 'instrumental',
+  'acoustic', 'acústico', 'reverb'];
+
+// Escolhe o vídeo usando a duração da LETRA sincronizada (é ela que define os tempos).
+function pickYouTubeVideo(data, lyricDur) {
+  if (!data) return null;
+  const list = Array.isArray(data.results) ? data.results : [];
+  if (!list.length || !lyricDur) return data.videoId || null;
+  const score = v => {
+    let s = v.topic ? 4 : 0;
+    const t = (v.title || '').toLowerCase();
+    if (YT_BAD_WORDS.some(w => t.includes(w))) s -= 3;
+    if (t.includes('official audio') || t.includes('áudio oficial')) s += 1;
+    if (v.duration != null) {
+      const d = Math.abs(v.duration - lyricDur);
+      s += d <= 2 ? 3 : d <= 4 ? 1.5 : d <= 10 ? 0 : -2;
+    }
+    return s;
+  };
+  return [...list].sort((a, b) => score(b) - score(a))[0].videoId || data.videoId || null;
+}
+
+async function fetchYouTubeId(item, lyricDur) {
+  const data = await fetchYouTubeCandidates(item);
+  return pickYouTubeVideo(data, lyricDur || item.duration);
+}
+
+// Músicas salvas antes desta correção usam o 1º vídeo da busca (às vezes um
+// lyric video com intro diferente). Ao abrir, troca pelo áudio oficial uma vez.
+const YT_MATCH_VERSION = 2;
+async function upgradeSongVideo(song) {
+  if (song.isLocal || song.ytMatch >= YT_MATCH_VERSION || song.manualSync) return;
+  try {
+    const lyricDur = song.lyricDuration || song.duration;
+    const id = await fetchYouTubeId(
+      { artistName: song.artist, trackName: song.title, duration: lyricDur }, lyricDur);
+    if (id) song.videoId = id;
+    song.ytMatch = YT_MATCH_VERSION;
+    saveSong(song);
+  } catch { /* mantém o vídeo antigo */ }
 }
 
 function resetYtModalUI() {
@@ -1482,6 +1528,8 @@ async function processSong(item, videoId, isLocal = false) {
     duration: item.duration,
     videoId: videoId,
     isLocal: isLocal,
+    ytMatch: YT_MATCH_VERSION,
+    lyricDuration: item.lyricDuration || item.duration,
     lyrics: finalLyrics,
     lastPlayed: new Date().toISOString(),
   };
@@ -1613,6 +1661,12 @@ async function openPlayer(song) {
     localAudioEl.onpause = null;
 
     statusEl.innerHTML = 'Carregando YouTube...';
+
+    if (!song.isLocal && !(song.ytMatch >= YT_MATCH_VERSION) && !song.manualSync) {
+      statusEl.innerHTML = 'Procurando o áudio oficial para sincronizar melhor...';
+      await upgradeSongVideo(song);
+      statusEl.innerHTML = 'Carregando YouTube...';
+    }
 
     await sleep(200);
 
@@ -1919,6 +1973,7 @@ function markStart(i, e) {
     if (prev.end > song.lyrics[i].start) prev.end = song.lyrics[i].start;
     break;
   }
+  song.manualSync = true;
   rebuildMeta();
   saveSong(song);
   const sign = delta >= 0 ? '+' : '−';
