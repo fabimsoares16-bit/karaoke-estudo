@@ -183,6 +183,25 @@ class KaraServer(http.server.SimpleHTTPRequestHandler):
                 self._send_json({'videoId': None, 'error': str(e)}, status=502)
             return
 
+        if self.path.startswith('/api/search_lrc?') and 'track_name=' in self.path:
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            q = {k: params[k][0] for k in ('track_name', 'artist_name', 'album_name', 'duration')
+                 if params.get(k, [''])[0]}
+            try:
+                data = fetch("https://lrclib.net/api/get?" + urllib.parse.urlencode(q),
+                             {'User-Agent': 'KaraokeEstudo/1.0 (https://github.com/fabio/karaoke)'},
+                             retries=0)
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(data)
+            except urllib.error.HTTPError as e:
+                self._send_json({'error': 'HTTP %d' % e.code}, status=e.code)
+            except Exception as e:
+                self._send_json({'error': str(e)}, status=502)
+            return
+
         if self.path.startswith('/api/search_lrc?q='):
             query = urllib.parse.unquote(self.path.split('q=')[1])
             url = "https://lrclib.net/api/search?q=" + urllib.parse.quote(query)

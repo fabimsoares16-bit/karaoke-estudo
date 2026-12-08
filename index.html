@@ -944,6 +944,46 @@ async function translateLines(lines, onProgress) {
   return results.map((t, k) => t || (texts[k].length < 3 ? texts[k] : TRANSLATE_FAIL));
 }
 
+// Músicas salvas antes desta correção podem ter vindo de uma versão da letra com
+// os tempos de outro vídeo. Ao abrir, consulta a letra exata da gravação e, se o
+// texto for o mesmo, troca só os tempos (tradução e pronúncia são mantidas).
+const LRC_MATCH_VERSION = 2;
+async function repairLyricTiming(song) {
+  if (song.isLocal || song.manualSync || song.lrcMatch >= LRC_MATCH_VERSION) return;
+  const item = { trackName: song.title, artistName: song.artist, albumName: song.album, duration: song.duration };
+  let exact = null;
+  try { exact = await getLRCLIBExact(item, true) || await getLRCLIBExact(item, false); } catch {}
+  if (!exact) { song.lrcMatch = LRC_MATCH_VERSION; saveSong(song); return; }
+  const fresh = parseLRC(exact.syncedLyrics);
+  const lines = song.lyrics.filter(l => !l.tag);
+  // Alinha pelo TEXTO (as versões podem ter uma linha a mais ou a menos).
+  const times = new Array(lines.length).fill(null);
+  let j = 0, hits = 0;
+  lines.forEach((l, k) => {
+    const txt = normName(l.words.map(w => w[0]).join(' '));
+    for (let q = j; q < Math.min(fresh.length, j + 4); q++) {
+      if (normName(fresh[q].text) === txt) { times[k] = fresh[q].time; j = q + 1; hits++; break; }
+    }
+  });
+  if (lines.length && hits >= lines.length * 0.85) {
+    // linhas sem par: tempo interpolado entre as vizinhas
+    times.forEach((t, k) => {
+      if (t != null) return;
+      const prev = times.slice(0, k).reverse().find(v => v != null);
+      const next = times.slice(k + 1).find(v => v != null);
+      times[k] = prev != null && next != null ? (prev + next) / 2 : prev != null ? prev + 3 : Math.max(0, (next || 1) - 3);
+    });
+    lines.forEach((l, k) => {
+      l.start = times[k];
+      l.end = k < lines.length - 1 ? times[k + 1] : times[k] + 4;
+    });
+    if (exact.duration) song.lyricDuration = exact.duration;
+    if (state.currentSong && state.currentSong.id === song.id) buildLyrics(song.lyrics);
+  }
+  song.lrcMatch = LRC_MATCH_VERSION;
+  saveSong(song);
+}
+
 // Músicas salvas no celular quando a tradução falhava ficaram com
 // "(clique para traduzir)". Ao abrir, refaz só essas linhas e salva.
 async function repairTranslations(song) {
@@ -1287,29 +1327,74 @@ function normName(s) {
   return (s || '').toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
+// Consulta exata no lrclib (artista + música + álbum + duração): devolve a letra
+// cadastrada para ESSA gravação. A busca livre traz várias versões enviadas por
+// usuários, algumas sincronizadas com outro vídeo (ex.: "Love Yourself" com a voz
+// em 0:10 em vez de 0:00), e o app escolhia uma delas por sorte.
+async function getLRCLIBExact(item, withAlbum = true) {
+  const p = new URLSearchParams({ track_name: item.trackName, artist_name: item.artistName });
+  if (withAlbum && item.albumName) p.set('album_name', item.albumName);
+  if (item.duration) p.set('duration', Math.round(item.duration));
+  for (const [url, ms] of [[`/api/search_lrc?${p}`, 6000], [`https://lrclib.net/api/get?${p}`, 4000]]) {
+    try {
+      const res = await fetchWithTimeout(url, ms);
+      if (res.status === 404) return null;          // não existe essa gravação exata
+      if (!res.ok) continue;
+      const x = await res.json();
+      return x && x.syncedLyrics ? x : null;
+    } catch { /* tenta a próxima */ }
+  }
+  return null;
+}
+
+const LRC_BAD_WORDS = ['video', 'vídeo', 'movement', 'lyric', 'live', 'ao vivo', 'remix',
+  'cover', 'sped', 'slowed', 'karaoke', 'instrumental', 'acoustic', 'reverb', '8d'];
+
+// Tempo da 1ª linha cantada (para comparar versões da mesma letra).
+function firstLrcTime(synced) {
+  const m = (synced || '').match(/\[(\d+):(\d+(?:\.\d+)?)\]\s*\S/);
+  return m ? parseInt(m[1]) * 60 + parseFloat(m[2]) : null;
+}
+
 // Busca a letra da música já com o nome correto vindo do iTunes.
 async function fetchLyricsFor(item) {
   const q = `${item.artistName} ${item.trackName}`;
   const wantT = normName(item.trackName);
   const wantA = normName(item.artistName);
-  // 1) lrclib — letra COM sincronia (fonte preferida). Escolhe pelo NOME
-  //    (artista + título), não pela duração, para não pegar a música errada.
+  // 0) consulta exata (com e sem o nome do álbum)
+  try {
+    const exact = await getLRCLIBExact(item, true) || await getLRCLIBExact(item, false);
+    if (exact) return exact;
+  } catch { /* segue para a busca livre */ }
+  // 1) lrclib — busca livre. Escolhe pelo NOME (artista + título) e, entre as
+  //    versões da mesma música, pela duração igual à da gravação e pelos tempos
+  //    em que a maioria das versões concorda.
   try {
     const list = await searchLRCLIB(q);
     if (Array.isArray(list) && list.length) {
+      const durOk = x => item.duration && x.duration && Math.abs(x.duration - item.duration) <= 2;
+      // "voto da maioria": quantas versões de mesma duração começam no mesmo segundo
+      const starts = list.filter(x => x.syncedLyrics && durOk(x)).map(x => firstLrcTime(x.syncedLyrics));
+      const votes = t => t == null ? 0 : starts.filter(u => u != null && Math.abs(u - t) <= 1).length;
       const scored = list.map(x => {
         const t = normName(x.trackName), a = normName(x.artistName);
         let s = 0;
         if (t === wantT) s += 4; else if (t.includes(wantT) || wantT.includes(t)) s += 2;
         if (a === wantA) s += 3; else if (a.includes(wantA) || wantA.includes(a)) s += 1;
+        const nameOk = s >= 3;                            // casamento mínimo de nome
         if (x.syncedLyrics) s += 2;                       // prefere sincronizada
-        if (item.duration && x.duration)                  // duração só como desempate
-          s += Math.max(0, 1 - Math.abs(x.duration - item.duration) / 45);
-        return { x, s };
+        const names = ((x.trackName || '') + ' ' + (x.albumName || '')).toLowerCase();
+        if (LRC_BAD_WORDS.some(w => names.includes(w) && !(item.trackName || '').toLowerCase().includes(w))) s -= 2;
+        if (item.duration && x.duration) {
+          const d = Math.abs(x.duration - item.duration);
+          s += d <= 2 ? 3 : d <= 5 ? 1 : d > 15 ? -2 : 0;
+        }
+        if (x.syncedLyrics && durOk(x)) s += Math.min(votes(firstLrcTime(x.syncedLyrics)), 5) * 0.6;
+        return { x, s, nameOk };
       }).sort((p, q2) => q2.s - p.s);
-      const best = scored[0];
+      const best = scored.find(e => e.nameOk && (e.x.syncedLyrics || e.x.plainLyrics));
       // exige um casamento mínimo de nome para não trazer letra de outra música
-      if (best && best.s >= 3 && (best.x.syncedLyrics || best.x.plainLyrics)) return best.x;
+      if (best) return best.x;
     }
   } catch { /* tenta o fallback */ }
   // 2) lyrics.ovh — letra simples (sem sincronia), com o nome já corrigido
@@ -1588,6 +1673,7 @@ async function processSong(item, videoId, isLocal = false) {
     videoId: videoId,
     isLocal: isLocal,
     ytMatch: YT_MATCH_VERSION,
+    lrcMatch: LRC_MATCH_VERSION,
     videoCandidates: (item.videoCandidates || []).filter(id => id !== videoId).length
       ? item.videoCandidates : [],
     lyricDuration: item.lyricDuration || item.duration,
@@ -1675,6 +1761,7 @@ async function openPlayer(song) {
 
   buildLyrics(song.lyrics);
   repairTranslations(song);
+  repairLyricTiming(song);
 
   const playBtn = document.getElementById('playBtn');
   const statusEl = document.getElementById('playerStatus');
