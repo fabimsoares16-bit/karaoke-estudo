@@ -1417,7 +1417,7 @@ async function fetchYouTubeCandidates(item) {
 
 const YT_BAD_WORDS = ['lyric', 'letra', 'legendado', 'traducao', 'tradução', 'live', 'ao vivo',
   'cover', 'remix', 'sped up', 'slowed', 'nightcore', '8d', 'karaoke', 'instrumental',
-  'acoustic', 'acústico', 'reverb'];
+  'acoustic', 'acústico', 'reverb', 'demo', 'sessions', 'radio edit', 'extended'];
 
 // Confere se o vídeo é mesmo desta música: o título precisa conter o nome da
 // faixa (sem "(feat. ...)", "- Remastered" etc.) e, de preferência, o artista
@@ -1430,6 +1430,19 @@ function videoMatch(v, item) {
     track: !track || title.includes(track),
     artist: !artist || title.includes(artist) || ch.includes(artist),
   };
+}
+
+// Conta as marcações entre () ou [] no título do vídeo que indicam OUTRA versão
+// da música (demo, ao vivo, sessions, feat. que a faixa não tem...). Marcações
+// neutras como "Official Audio", "Lyrics", "HQ" ou "Remastered 2011" não contam.
+const YT_NEUTRAL_TAGS = /\b(official|oficial|audio|áudio|video|vídeo|music|lyrics?|letra|hq|hd|4k|visualizer|explicit|clean|remaster(ed)?|\d{4}|from|the|album|com|de|do|da|e|and)\b/g;
+function variantTags(title, item) {
+  const track = normName(item.trackName);
+  const tags = [...(title || '').matchAll(/[\(\[]([^\)\]]*)[\)\]]/g)].map(m => normName(m[1]));
+  // participação de quem já está no nome do artista ("with Khalid") não é outra versão
+  const artistWords = new Set(normName(item.artistName).split(' ').concat(['feat', 'ft', 'with', 'part', 'participacao']));
+  return tags.filter(tag => tag && !track.includes(tag) &&
+    tag.replace(YT_NEUTRAL_TAGS, ' ').split(' ').filter(w => w && !artistWords.has(w)).length > 0).length;
 }
 
 // Ordena os vídeos candidatos: só os desta música, preferindo o áudio oficial
@@ -1445,8 +1458,10 @@ function rankYouTubeVideos(data, item, lyricDur, exclude = []) {
     let s = v.topic ? 4 : 0;
     if (!m.artist) s -= 3;                        // mesmo nome, outro artista
     const t = (v.title || '').toLowerCase();
-    if (YT_BAD_WORDS.some(w => t.includes(w))) s -= 3;
-    if (t.includes('official audio') || t.includes('áudio oficial')) s += 1;
+    if (YT_BAD_WORDS.some(w => t.includes(w) && !(item.trackName || '').toLowerCase().includes(w))) s -= 3;
+    s -= 4 * variantTags(v.title, item);         // "[French Demo]", "(Deezer Sessions)"...
+    if (t.includes('official audio') || t.includes('áudio oficial') || /\baudio\b/.test(t)) s += 1;
+    if (/official (music )?video|videoclipe|clipe oficial|\bmv\b/.test(t)) s -= 1.5; // clipe tem intro/cenas extras
     if (lyricDur && v.duration != null) {
       const d = Math.abs(v.duration - lyricDur);
       s += d <= 2 ? 3 : d <= 4 ? 1.5 : d <= 10 ? 0 : -2;
@@ -1469,7 +1484,7 @@ async function fetchYouTubeId(item, lyricDur) {
 
 // Músicas salvas antes desta correção usam o 1º vídeo da busca (às vezes um
 // lyric video com intro diferente ou outra música). Ao abrir, refaz a escolha uma vez.
-const YT_MATCH_VERSION = 3;
+const YT_MATCH_VERSION = 4;
 async function upgradeSongVideo(song) {
   if (song.isLocal || song.ytMatch >= YT_MATCH_VERSION || song.manualSync) return;
   try {
