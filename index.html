@@ -948,40 +948,118 @@ async function translateLines(lines, onProgress) {
 // os tempos de outro vídeo. Ao abrir, consulta a letra exata da gravação e, se o
 // texto for o mesmo, troca só os tempos (tradução e pronúncia são mantidas).
 const LRC_MATCH_VERSION = 2;
+// Troca os tempos das linhas pelos de outra versão sincronizada da MESMA letra,
+// alinhando pelo texto (as versões podem ter uma linha a mais ou a menos).
+// Tradução e pronúncia são mantidas. Devolve true se aplicou.
+function applyLrcTimes(song, synced, duration) {
+  const fresh = parseLRC(synced);
+  const lines = song.lyrics.filter(l => !l.tag);
+  // Sequência de palavras da outra versão, cada uma com o seu tempo (interpolado
+  // dentro da linha). Assim funciona mesmo quando as linhas estão divididas de
+  // outro jeito ("You call me, all friendly, tellin' me..." numa linha só).
+  const stream = [];
+  fresh.forEach((f, i) => {
+    const ws = normName(f.text).split(' ').filter(Boolean);
+    const span = Math.min(8, Math.max(0.5, (fresh[i + 1] ? fresh[i + 1].time : f.time + 4) - f.time));
+    ws.forEach((w, k) => stream.push({ w, t: f.time + span * k / ws.length }));
+  });
+  const times = new Array(lines.length).fill(null);
+  let pos = 0, hits = 0;
+  lines.forEach((l, k) => {
+    const ws = normName(l.words.map(w => w[0]).join(' ')).split(' ').filter(Boolean);
+    const head = ws.slice(0, 3);
+    if (!head.length) return;
+    const need = Math.min(head.length, 2);
+    for (let q = pos; q < Math.min(stream.length, pos + 80); q++) {
+      let ok = 0;
+      head.forEach((w, h) => { if (stream[q + h] && stream[q + h].w === w) ok++; });
+      if (ok >= need && stream[q].w === head[0]) {
+        times[k] = stream[q].t; pos = q + ws.length; hits++; break;
+      }
+    }
+  });
+  if (!lines.length || hits < lines.length * 0.85) return false;
+  // linhas sem par: tempo interpolado entre as vizinhas
+  times.forEach((t, k) => {
+    if (t != null) return;
+    const prev = times.slice(0, k).reverse().find(v => v != null);
+    const next = times.slice(k + 1).find(v => v != null);
+    times[k] = prev != null && next != null ? (prev + next) / 2 : prev != null ? prev + 3 : Math.max(0, (next || 1) - 3);
+  });
+  lines.forEach((l, k) => {
+    l.start = times[k];
+    l.end = k < lines.length - 1 ? times[k + 1] : times[k] + 4;
+  });
+  if (duration) song.lyricDuration = duration;
+  if (state.currentSong && state.currentSong.id === song.id) {
+    buildLyrics(song.lyrics);
+    if (typeof updateSync === 'function') updateSync();
+  }
+  return true;
+}
+
+const repairJobs = new Map();   // reparo da letra em andamento, por música
 async function repairLyricTiming(song) {
   if (song.isLocal || song.manualSync || song.lrcMatch >= LRC_MATCH_VERSION) return;
   const item = { trackName: song.title, artistName: song.artist, albumName: song.album, duration: song.duration };
   let exact = null;
   try { exact = await getLRCLIBExact(item, true) || await getLRCLIBExact(item, false); } catch {}
-  if (!exact) { song.lrcMatch = LRC_MATCH_VERSION; saveSong(song); return; }
-  const fresh = parseLRC(exact.syncedLyrics);
-  const lines = song.lyrics.filter(l => !l.tag);
-  // Alinha pelo TEXTO (as versões podem ter uma linha a mais ou a menos).
-  const times = new Array(lines.length).fill(null);
-  let j = 0, hits = 0;
-  lines.forEach((l, k) => {
-    const txt = normName(l.words.map(w => w[0]).join(' '));
-    for (let q = j; q < Math.min(fresh.length, j + 4); q++) {
-      if (normName(fresh[q].text) === txt) { times[k] = fresh[q].time; j = q + 1; hits++; break; }
-    }
-  });
-  if (lines.length && hits >= lines.length * 0.85) {
-    // linhas sem par: tempo interpolado entre as vizinhas
-    times.forEach((t, k) => {
-      if (t != null) return;
-      const prev = times.slice(0, k).reverse().find(v => v != null);
-      const next = times.slice(k + 1).find(v => v != null);
-      times[k] = prev != null && next != null ? (prev + next) / 2 : prev != null ? prev + 3 : Math.max(0, (next || 1) - 3);
-    });
-    lines.forEach((l, k) => {
-      l.start = times[k];
-      l.end = k < lines.length - 1 ? times[k + 1] : times[k] + 4;
-    });
-    if (exact.duration) song.lyricDuration = exact.duration;
-    if (state.currentSong && state.currentSong.id === song.id) buildLyrics(song.lyrics);
-  }
+  if (exact) applyLrcTimes(song, exact.syncedLyrics, exact.duration);
   song.lrcMatch = LRC_MATCH_VERSION;
   saveSong(song);
+}
+
+// A letra precisa seguir o ÁUDIO QUE ESTÁ TOCANDO. Muitas vezes o áudio oficial
+// do álbum não pode tocar fora do YouTube (erro 150) e o app acaba num lyric video
+// ou no clipe, que têm outra duração e outros tempos. Aqui o app mede a duração
+// real do vídeo carregado e, se não bater com a da letra, procura no lrclib a
+// versão sincronizada com um áudio dessa mesma duração e usa os tempos dela.
+async function syncLyricsToVideo(song, videoDur) {
+  if (!song || song.isLocal || song.manualSync || !videoDur) return;
+  if (song.syncedVideo === song.videoId) return;          // já ajustada para este vídeo
+  if (repairJobs.has(song.id)) await repairJobs.get(song.id); // espera o reparo da letra exata
+  const lyricDur = song.lyricDuration || song.duration;
+  const videoId = song.videoId;
+  if (lyricDur && Math.abs(videoDur - lyricDur) <= 1.5) {
+    song.syncedVideo = videoId; saveSong(song); return;
+  }
+  const wantT = normName(song.title), wantA = normName(song.artist);
+  let list = [];
+  try { list = await searchLRCLIB(`${song.artist} ${song.title}`); } catch {}
+  try {
+    const g = await getLRCLIBExact({ trackName: song.title, artistName: song.artist, duration: videoDur }, false);
+    if (g) list = [g, ...(list || [])];
+  } catch {}
+  const near = (Array.isArray(list) ? list : []).filter(x => {
+    if (!x || !x.syncedLyrics || !x.duration || Math.abs(x.duration - videoDur) > 1.5) return false;
+    const t = normName(x.trackName), a = normName(x.artistName);
+    return (t.includes(wantT) || wantT.includes(t)) && (!wantA || a.includes(wantA) || wantA.includes(a) || t.includes(wantA));
+  });
+  if (!near.length) return;                                // nenhuma versão com essa duração
+  // entre as versões com a duração do vídeo, a que tem o início mais "votado"
+  const starts = near.map(x => firstLrcTime(x.syncedLyrics));
+  const votes = t => starts.filter(u => u != null && t != null && Math.abs(u - t) <= 0.6).length;
+  near.sort((x, y) => votes(firstLrcTime(y.syncedLyrics)) - votes(firstLrcTime(x.syncedLyrics)));
+  if (song.videoId !== videoId) return;                    // o vídeo mudou no meio do caminho
+  for (const x of near) {
+    if (applyLrcTimes(song, x.syncedLyrics, x.duration)) {
+      song.syncedVideo = videoId;
+      saveSong(song);
+      showToast('Letra ajustada à versão do vídeo que está tocando');
+      return;
+    }
+  }
+}
+
+// Espera o player saber a duração do vídeo carregado e ajusta a letra a ele.
+async function checkVideoSync() {
+  const song = state.currentSong;
+  if (!song || song.isLocal || audioMode !== 'yt') return;
+  for (let i = 0; i < 20; i++) {
+    const d = ytPlayer && ytReady && ytPlayer.getDuration ? ytPlayer.getDuration() : 0;
+    if (d > 0) return syncLyricsToVideo(song, d);
+    await sleep(500);
+  }
 }
 
 // Músicas salvas no celular quando a tradução falhava ficaram com
@@ -1466,9 +1544,11 @@ function rankYouTubeVideos(data, item, lyricDur, exclude = []) {
       const d = Math.abs(v.duration - lyricDur);
       s += d <= 2 ? 3 : d <= 4 ? 1.5 : d <= 10 ? 0 : -2;
     }
-    scored.push({ id: v.videoId, s });
+    scored.push({ id: v.videoId, s, artist: m.artist });
   }
-  return scored.sort((x, y) => y.s - x.s).map(x => x.id).slice(0, 8);
+  // havendo vídeos com o nome do artista, descarta os sem ele (mesmo título, outro cantor)
+  const pool = scored.some(x => x.artist) ? scored.filter(x => x.artist) : scored;
+  return pool.sort((x, y) => y.s - x.s).map(x => x.id).slice(0, 8);
 }
 
 function pickYouTubeVideo(data, item, lyricDur) {
@@ -1521,6 +1601,7 @@ async function handleYTUnavailable(code) {
     saveSong(song);
     statusEl.innerHTML = 'Vídeo indisponível — troquei por outra versão. Pressione <b>▶</b>';
     ytPlayer.cueVideoById(next);
+    setTimeout(checkVideoSync, 1500);
     return true;
   } catch (e) {
     console.error('Falha ao trocar vídeo:', e);
@@ -1776,7 +1857,7 @@ async function openPlayer(song) {
 
   buildLyrics(song.lyrics);
   repairTranslations(song);
-  repairLyricTiming(song);
+  repairJobs.set(song.id, repairLyricTiming(song));
 
   const playBtn = document.getElementById('playBtn');
   const statusEl = document.getElementById('playerStatus');
@@ -1837,6 +1918,7 @@ async function openPlayer(song) {
       await loadYouTubeAPI();
       await initYTPlayer(song.videoId);
       playBtn.disabled = false;
+      checkVideoSync();
       statusEl.innerHTML = 'Pronto! Pressione <b>▶</b> ou clique no player do YouTube';
     } catch (e) {
       console.error('YouTube error:', e);
