@@ -944,6 +944,46 @@ async function translateLines(lines, onProgress) {
   return results.map((t, k) => t || (texts[k].length < 3 ? texts[k] : TRANSLATE_FAIL));
 }
 
+// Músicas salvas antes desta correção podem ter vindo de uma versão da letra com
+// os tempos de outro vídeo. Ao abrir, consulta a letra exata da gravação e, se o
+// texto for o mesmo, troca só os tempos (tradução e pronúncia são mantidas).
+const LRC_MATCH_VERSION = 2;
+async function repairLyricTiming(song) {
+  if (song.isLocal || song.manualSync || song.lrcMatch >= LRC_MATCH_VERSION) return;
+  const item = { trackName: song.title, artistName: song.artist, albumName: song.album, duration: song.duration };
+  let exact = null;
+  try { exact = await getLRCLIBExact(item, true) || await getLRCLIBExact(item, false); } catch {}
+  if (!exact) { song.lrcMatch = LRC_MATCH_VERSION; saveSong(song); return; }
+  const fresh = parseLRC(exact.syncedLyrics);
+  const lines = song.lyrics.filter(l => !l.tag);
+  // Alinha pelo TEXTO (as versões podem ter uma linha a mais ou a menos).
+  const times = new Array(lines.length).fill(null);
+  let j = 0, hits = 0;
+  lines.forEach((l, k) => {
+    const txt = normName(l.words.map(w => w[0]).join(' '));
+    for (let q = j; q < Math.min(fresh.length, j + 4); q++) {
+      if (normName(fresh[q].text) === txt) { times[k] = fresh[q].time; j = q + 1; hits++; break; }
+    }
+  });
+  if (lines.length && hits >= lines.length * 0.85) {
+    // linhas sem par: tempo interpolado entre as vizinhas
+    times.forEach((t, k) => {
+      if (t != null) return;
+      const prev = times.slice(0, k).reverse().find(v => v != null);
+      const next = times.slice(k + 1).find(v => v != null);
+      times[k] = prev != null && next != null ? (prev + next) / 2 : prev != null ? prev + 3 : Math.max(0, (next || 1) - 3);
+    });
+    lines.forEach((l, k) => {
+      l.start = times[k];
+      l.end = k < lines.length - 1 ? times[k + 1] : times[k] + 4;
+    });
+    if (exact.duration) song.lyricDuration = exact.duration;
+    if (state.currentSong && state.currentSong.id === song.id) buildLyrics(song.lyrics);
+  }
+  song.lrcMatch = LRC_MATCH_VERSION;
+  saveSong(song);
+}
+
 // Músicas salvas no celular quando a tradução falhava ficaram com
 // "(clique para traduzir)". Ao abrir, refaz só essas linhas e salva.
 async function repairTranslations(song) {
@@ -1061,8 +1101,10 @@ function initYTPlayer(videoId) {
               150: 'Vídeo não permite reprodução embutida',
             };
             const msg = msgs[e.data] || 'Erro desconhecido (' + e.data + ')';
-            document.getElementById('playerStatus').innerHTML =
-              '⚠️ <b>Erro YouTube:</b> ' + msg + '. Tente outro link.';
+            handleYTUnavailable(e.data).then(switched => {
+              if (!switched) document.getElementById('playerStatus').innerHTML =
+                '⚠️ <b>Erro YouTube:</b> ' + msg + '. Tente outro link.';
+            });
           },
         }
       });
@@ -1248,16 +1290,18 @@ async function selectResult(id) {
   }
 
   // Busca a letra (lrclib com sincronia; senão lyrics.ovh) e o vídeo em paralelo.
-  const [lyrics, videoId] = await Promise.all([
+  const [lyrics, ytData] = await Promise.all([
     fetchLyricsFor(item).catch(() => null),
-    fetchYouTubeId(item).catch(() => null),
+    fetchYouTubeCandidates(item).catch(() => null),
   ]);
 
   if (lyrics) {
     item.syncedLyrics = lyrics.syncedLyrics || null;
     item.plainLyrics = lyrics.plainLyrics || null;
     if (!item.duration && lyrics.duration) item.duration = lyrics.duration;
+    if (lyrics.syncedLyrics && lyrics.duration) item.lyricDuration = lyrics.duration;
   }
+  const videoId = pickYouTubeVideo(ytData, item, item.lyricDuration || item.duration);
 
   if (!item.syncedLyrics && !item.plainLyrics) {
     if (card) card.innerHTML = originalHtml;
@@ -1283,29 +1327,74 @@ function normName(s) {
   return (s || '').toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
+// Consulta exata no lrclib (artista + música + álbum + duração): devolve a letra
+// cadastrada para ESSA gravação. A busca livre traz várias versões enviadas por
+// usuários, algumas sincronizadas com outro vídeo (ex.: "Love Yourself" com a voz
+// em 0:10 em vez de 0:00), e o app escolhia uma delas por sorte.
+async function getLRCLIBExact(item, withAlbum = true) {
+  const p = new URLSearchParams({ track_name: item.trackName, artist_name: item.artistName });
+  if (withAlbum && item.albumName) p.set('album_name', item.albumName);
+  if (item.duration) p.set('duration', Math.round(item.duration));
+  for (const [url, ms] of [[`/api/search_lrc?${p}`, 6000], [`https://lrclib.net/api/get?${p}`, 4000]]) {
+    try {
+      const res = await fetchWithTimeout(url, ms);
+      if (res.status === 404) return null;          // não existe essa gravação exata
+      if (!res.ok) continue;
+      const x = await res.json();
+      return x && x.syncedLyrics ? x : null;
+    } catch { /* tenta a próxima */ }
+  }
+  return null;
+}
+
+const LRC_BAD_WORDS = ['video', 'vídeo', 'movement', 'lyric', 'live', 'ao vivo', 'remix',
+  'cover', 'sped', 'slowed', 'karaoke', 'instrumental', 'acoustic', 'reverb', '8d'];
+
+// Tempo da 1ª linha cantada (para comparar versões da mesma letra).
+function firstLrcTime(synced) {
+  const m = (synced || '').match(/\[(\d+):(\d+(?:\.\d+)?)\]\s*\S/);
+  return m ? parseInt(m[1]) * 60 + parseFloat(m[2]) : null;
+}
+
 // Busca a letra da música já com o nome correto vindo do iTunes.
 async function fetchLyricsFor(item) {
   const q = `${item.artistName} ${item.trackName}`;
   const wantT = normName(item.trackName);
   const wantA = normName(item.artistName);
-  // 1) lrclib — letra COM sincronia (fonte preferida). Escolhe pelo NOME
-  //    (artista + título), não pela duração, para não pegar a música errada.
+  // 0) consulta exata (com e sem o nome do álbum)
+  try {
+    const exact = await getLRCLIBExact(item, true) || await getLRCLIBExact(item, false);
+    if (exact) return exact;
+  } catch { /* segue para a busca livre */ }
+  // 1) lrclib — busca livre. Escolhe pelo NOME (artista + título) e, entre as
+  //    versões da mesma música, pela duração igual à da gravação e pelos tempos
+  //    em que a maioria das versões concorda.
   try {
     const list = await searchLRCLIB(q);
     if (Array.isArray(list) && list.length) {
+      const durOk = x => item.duration && x.duration && Math.abs(x.duration - item.duration) <= 2;
+      // "voto da maioria": quantas versões de mesma duração começam no mesmo segundo
+      const starts = list.filter(x => x.syncedLyrics && durOk(x)).map(x => firstLrcTime(x.syncedLyrics));
+      const votes = t => t == null ? 0 : starts.filter(u => u != null && Math.abs(u - t) <= 1).length;
       const scored = list.map(x => {
         const t = normName(x.trackName), a = normName(x.artistName);
         let s = 0;
         if (t === wantT) s += 4; else if (t.includes(wantT) || wantT.includes(t)) s += 2;
         if (a === wantA) s += 3; else if (a.includes(wantA) || wantA.includes(a)) s += 1;
+        const nameOk = s >= 3;                            // casamento mínimo de nome
         if (x.syncedLyrics) s += 2;                       // prefere sincronizada
-        if (item.duration && x.duration)                  // duração só como desempate
-          s += Math.max(0, 1 - Math.abs(x.duration - item.duration) / 45);
-        return { x, s };
+        const names = ((x.trackName || '') + ' ' + (x.albumName || '')).toLowerCase();
+        if (LRC_BAD_WORDS.some(w => names.includes(w) && !(item.trackName || '').toLowerCase().includes(w))) s -= 2;
+        if (item.duration && x.duration) {
+          const d = Math.abs(x.duration - item.duration);
+          s += d <= 2 ? 3 : d <= 5 ? 1 : d > 15 ? -2 : 0;
+        }
+        if (x.syncedLyrics && durOk(x)) s += Math.min(votes(firstLrcTime(x.syncedLyrics)), 5) * 0.6;
+        return { x, s, nameOk };
       }).sort((p, q2) => q2.s - p.s);
-      const best = scored[0];
+      const best = scored.find(e => e.nameOk && (e.x.syncedLyrics || e.x.plainLyrics));
       // exige um casamento mínimo de nome para não trazer letra de outra música
-      if (best && best.s >= 3 && (best.x.syncedLyrics || best.x.plainLyrics)) return best.x;
+      if (best) return best.x;
     }
   } catch { /* tenta o fallback */ }
   // 2) lyrics.ovh — letra simples (sem sincronia), com o nome já corrigido
@@ -1316,12 +1405,129 @@ async function fetchLyricsFor(item) {
   return null;
 }
 
-async function fetchYouTubeId(item) {
+// Pergunta ao servidor os vídeos candidatos. O servidor já prefere o áudio
+// oficial do álbum (canal "Artista - Topic"), que tem os mesmos tempos da letra.
+async function fetchYouTubeCandidates(item) {
   const q = encodeURIComponent(item.artistName + ' ' + item.trackName + ' audio');
-  const res = await fetchWithTimeout(`/api/search_yt?q=${q}`, 10000);
+  const dur = item.duration ? `&dur=${Math.round(item.duration)}` : '';
+  const res = await fetchWithTimeout(`/api/search_yt?q=${q}${dur}`, 12000);
   if (!res.ok) return null;
-  const data = await res.json();
-  return data.videoId || null;
+  return res.json();
+}
+
+const YT_BAD_WORDS = ['lyric', 'letra', 'legendado', 'traducao', 'tradução', 'live', 'ao vivo',
+  'cover', 'remix', 'sped up', 'slowed', 'nightcore', '8d', 'karaoke', 'instrumental',
+  'acoustic', 'acústico', 'reverb', 'demo', 'sessions', 'radio edit', 'extended'];
+
+// Confere se o vídeo é mesmo desta música: o título precisa conter o nome da
+// faixa (sem "(feat. ...)", "- Remastered" etc.) e, de preferência, o artista
+// no título ou no canal. Evita tocar outra música no lugar.
+function videoMatch(v, item) {
+  const title = normName(v.title), ch = normName(v.channel);
+  const track = normName((item.trackName || '').replace(/\s*[\(\[].*?[\)\]]/g, '').split(' - ')[0]);
+  const artist = normName((item.artistName || '').split(/,|&| feat\.? | ft\.? | x /i)[0]);
+  return {
+    track: !track || title.includes(track),
+    artist: !artist || title.includes(artist) || ch.includes(artist),
+  };
+}
+
+// Conta as marcações entre () ou [] no título do vídeo que indicam OUTRA versão
+// da música (demo, ao vivo, sessions, feat. que a faixa não tem...). Marcações
+// neutras como "Official Audio", "Lyrics", "HQ" ou "Remastered 2011" não contam.
+const YT_NEUTRAL_TAGS = /\b(official|oficial|audio|áudio|video|vídeo|music|lyrics?|letra|hq|hd|4k|visualizer|explicit|clean|remaster(ed)?|\d{4}|from|the|album|com|de|do|da|e|and)\b/g;
+function variantTags(title, item) {
+  const track = normName(item.trackName);
+  const tags = [...(title || '').matchAll(/[\(\[]([^\)\]]*)[\)\]]/g)].map(m => normName(m[1]));
+  // participação de quem já está no nome do artista ("with Khalid") não é outra versão
+  const artistWords = new Set(normName(item.artistName).split(' ').concat(['feat', 'ft', 'with', 'part', 'participacao']));
+  return tags.filter(tag => tag && !track.includes(tag) &&
+    tag.replace(YT_NEUTRAL_TAGS, ' ').split(' ').filter(w => w && !artistWords.has(w)).length > 0).length;
+}
+
+// Ordena os vídeos candidatos: só os desta música, preferindo o áudio oficial
+// do álbum (canal Topic) com a mesma duração da letra sincronizada.
+function rankYouTubeVideos(data, item, lyricDur, exclude = []) {
+  const list = (data && Array.isArray(data.results)) ? data.results : [];
+  if (!list.length) return data && data.videoId && !exclude.includes(data.videoId) ? [data.videoId] : [];
+  const scored = [];
+  for (const v of list) {
+    if (!v.videoId || exclude.includes(v.videoId)) continue;
+    const m = videoMatch(v, item);
+    if (!m.track) continue;                       // outra música: descarta
+    let s = v.topic ? 4 : 0;
+    if (!m.artist) s -= 3;                        // mesmo nome, outro artista
+    const t = (v.title || '').toLowerCase();
+    if (YT_BAD_WORDS.some(w => t.includes(w) && !(item.trackName || '').toLowerCase().includes(w))) s -= 3;
+    s -= 4 * variantTags(v.title, item);         // "[French Demo]", "(Deezer Sessions)"...
+    if (t.includes('official audio') || t.includes('áudio oficial') || /\baudio\b/.test(t)) s += 1;
+    if (/official (music )?video|videoclipe|clipe oficial|\bmv\b/.test(t)) s -= 1.5; // clipe tem intro/cenas extras
+    if (lyricDur && v.duration != null) {
+      const d = Math.abs(v.duration - lyricDur);
+      s += d <= 2 ? 3 : d <= 4 ? 1.5 : d <= 10 ? 0 : -2;
+    }
+    scored.push({ id: v.videoId, s });
+  }
+  return scored.sort((x, y) => y.s - x.s).map(x => x.id).slice(0, 8);
+}
+
+function pickYouTubeVideo(data, item, lyricDur) {
+  const ranked = rankYouTubeVideos(data, item, lyricDur);
+  item.videoCandidates = ranked;
+  return ranked[0] || null;
+}
+
+async function fetchYouTubeId(item, lyricDur) {
+  const data = await fetchYouTubeCandidates(item);
+  return pickYouTubeVideo(data, item, lyricDur || item.duration);
+}
+
+// Músicas salvas antes desta correção usam o 1º vídeo da busca (às vezes um
+// lyric video com intro diferente ou outra música). Ao abrir, refaz a escolha uma vez.
+const YT_MATCH_VERSION = 4;
+async function upgradeSongVideo(song) {
+  if (song.isLocal || song.ytMatch >= YT_MATCH_VERSION || song.manualSync) return;
+  try {
+    const lyricDur = song.lyricDuration || song.duration;
+    const item = { artistName: song.artist, trackName: song.title, duration: lyricDur };
+    const id = await fetchYouTubeId(item, lyricDur);
+    if (id) { song.videoId = id; song.videoCandidates = item.videoCandidates; }
+    song.ytMatch = YT_MATCH_VERSION;
+    saveSong(song);
+  } catch { /* mantém o vídeo antigo */ }
+}
+
+// Vídeo indisponível (removido, bloqueado no país ou sem permissão para tocar
+// fora do YouTube): troca sozinho pelo próximo candidato desta mesma música.
+let ytSwitching = false;
+async function handleYTUnavailable(code) {
+  const song = state.currentSong;
+  if (!song || song.isLocal || ytSwitching || ![100, 101, 150].includes(code)) return false;
+  ytSwitching = true;
+  const statusEl = document.getElementById('playerStatus');
+  try {
+    song.failedVideos = [...new Set([...(song.failedVideos || []), song.videoId])];
+    let next = (song.videoCandidates || []).find(id => !song.failedVideos.includes(id));
+    if (!next) {
+      statusEl.innerHTML = 'Vídeo indisponível. Procurando outra versão...';
+      const lyricDur = song.lyricDuration || song.duration;
+      const item = { artistName: song.artist, trackName: song.title, duration: lyricDur };
+      const data = await fetchYouTubeCandidates(item).catch(() => null);
+      song.videoCandidates = rankYouTubeVideos(data, item, lyricDur, song.failedVideos);
+      next = song.videoCandidates[0];
+    }
+    if (!next || !ytPlayer) return false;
+    song.videoId = next;
+    saveSong(song);
+    statusEl.innerHTML = 'Vídeo indisponível — troquei por outra versão. Pressione <b>▶</b>';
+    ytPlayer.cueVideoById(next);
+    return true;
+  } catch (e) {
+    console.error('Falha ao trocar vídeo:', e);
+    return false;
+  } finally {
+    ytSwitching = false;
+  }
 }
 
 function resetYtModalUI() {
@@ -1481,6 +1687,11 @@ async function processSong(item, videoId, isLocal = false) {
     duration: item.duration,
     videoId: videoId,
     isLocal: isLocal,
+    ytMatch: YT_MATCH_VERSION,
+    lrcMatch: LRC_MATCH_VERSION,
+    videoCandidates: (item.videoCandidates || []).filter(id => id !== videoId).length
+      ? item.videoCandidates : [],
+    lyricDuration: item.lyricDuration || item.duration,
     lyrics: finalLyrics,
     lastPlayed: new Date().toISOString(),
   };
@@ -1565,6 +1776,7 @@ async function openPlayer(song) {
 
   buildLyrics(song.lyrics);
   repairTranslations(song);
+  repairLyricTiming(song);
 
   const playBtn = document.getElementById('playBtn');
   const statusEl = document.getElementById('playerStatus');
@@ -1612,6 +1824,12 @@ async function openPlayer(song) {
     localAudioEl.onpause = null;
 
     statusEl.innerHTML = 'Carregando YouTube...';
+
+    if (!song.isLocal && !(song.ytMatch >= YT_MATCH_VERSION) && !song.manualSync) {
+      statusEl.innerHTML = 'Procurando o áudio oficial para sincronizar melhor...';
+      await upgradeSongVideo(song);
+      statusEl.innerHTML = 'Carregando YouTube...';
+    }
 
     await sleep(200);
 
@@ -1876,7 +2094,7 @@ function toggleEditMode() {
   document.getElementById('toggleEdit').classList.toggle('on', state.editing);
   const status = document.getElementById('playerStatus');
   status.innerHTML = state.editing
-    ? 'Modo ajuste: toque a música e clique <b>marcar início</b>'
+    ? 'Modo ajuste: toque a música e clique <b>marcar início</b> na linha que está sendo cantada (as seguintes acompanham)'
     : 'Modo ajuste desligado.';
 }
 
@@ -1899,11 +2117,30 @@ function markStart(i, e) {
   const song = state.currentSong;
   if (!song) return;
 
-  song.lyrics[i].start = parseFloat(t.toFixed(2));
-  lineEls[i].querySelector('.time-badge').textContent = fmt(t);
+  // Desloca esta linha e TODAS as seguintes pela mesma diferença: quando o vídeo
+  // do YouTube tem a intro cortada (ou mais longa) que a letra sincronizada,
+  // basta marcar a primeira linha para a música inteira voltar a acompanhar.
+  const delta = parseFloat(t.toFixed(2)) - song.lyrics[i].start;
+  const prevStart = song.lyrics[i].start;
+  song.lyrics.forEach((item, k) => {
+    if (item.tag || k < i || item.start < prevStart) return;
+    item.start = Math.max(0, parseFloat((item.start + delta).toFixed(2)));
+    item.end = Math.max(item.start + 0.5, parseFloat((item.end + delta).toFixed(2)));
+    const badge = lineEls[k] && lineEls[k].querySelector('.time-badge');
+    if (badge) badge.textContent = fmt(item.start);
+  });
+  // a linha anterior termina onde esta começa
+  for (let k = i - 1; k >= 0; k--) {
+    const prev = song.lyrics[k];
+    if (prev.tag) continue;
+    if (prev.end > song.lyrics[i].start) prev.end = song.lyrics[i].start;
+    break;
+  }
+  song.manualSync = true;
   rebuildMeta();
   saveSong(song);
-  showToast(`Início marcado em ${fmt(t)}`);
+  const sign = delta >= 0 ? '+' : '−';
+  showToast(`Início marcado em ${fmt(t)} — linhas seguintes ajustadas (${sign}${Math.abs(delta).toFixed(1)}s)`);
 }
 
 function rebuildMeta() {
